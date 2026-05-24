@@ -43,66 +43,145 @@ bool SaveMailbox(const string& fileName, Mailbox& mailbox)
         mailbox.totalSize += msg.size;
     }
     mailbox.crc = CalculateCRC(mailbox.messages);
-    HANDLE hFile = CreateFileA(
-        fileName.c_str(),
-        GENERIC_WRITE,
-        0,
-        NULL,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL
-    );
+    DWORD fileSize =
+        sizeof(DWORD) * 4 +
+        mailbox.totalSize +
+        mailbox.messageCount * sizeof(DWORD);
+    HANDLE hFile =
+        CreateFileA(
+            fileName.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            NULL,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL
+        );
     if (hFile == INVALID_HANDLE_VALUE)
+        return false;
+    HANDLE hMapping =
+        CreateFileMappingA(
+            hFile,
+            NULL,
+            PAGE_READWRITE,
+            0,
+            fileSize,
+            NULL
+        );
+    if (hMapping == NULL)
     {
-        cout << "Помилка створення або відкриття файлу.\n";
+        CloseHandle(hFile);
         return false;
     }
-    DWORD written;
-    WriteFile(hFile, &mailbox.maxSize, sizeof(DWORD), &written, NULL);
-    WriteFile(hFile, &mailbox.messageCount, sizeof(DWORD), &written, NULL);
-    WriteFile(hFile, &mailbox.totalSize, sizeof(DWORD), &written, NULL);
-    WriteFile(hFile, &mailbox.crc, sizeof(DWORD), &written, NULL);
+    BYTE* data =
+        (BYTE*)MapViewOfFile(
+            hMapping,
+            FILE_MAP_ALL_ACCESS,
+            0,
+            0,
+            fileSize
+        );
+    if (data == NULL)
+    {
+        CloseHandle(hMapping);
+        CloseHandle(hFile);
+        return false;
+    }
+    BYTE* ptr = data;
+    memcpy(ptr, &mailbox.maxSize, sizeof(DWORD));
+    ptr += sizeof(DWORD);
+    memcpy(ptr, &mailbox.messageCount, sizeof(DWORD));
+    ptr += sizeof(DWORD);
+    memcpy(ptr, &mailbox.totalSize, sizeof(DWORD));
+    ptr += sizeof(DWORD);
+    memcpy(ptr, &mailbox.crc, sizeof(DWORD));
+    ptr += sizeof(DWORD);
     for (const Message& msg : mailbox.messages)
     {
-        WriteFile(hFile, &msg.size, sizeof(DWORD), &written, NULL);
-        WriteFile(hFile, msg.body.c_str(), msg.size, &written, NULL);
+        memcpy(ptr, &msg.size, sizeof(DWORD));
+        ptr += sizeof(DWORD);
+        memcpy(ptr, msg.body.c_str(), msg.size);
+        ptr += msg.size;
     }
+    UnmapViewOfFile(data);
+    CloseHandle(hMapping);
     CloseHandle(hFile);
     return true;
 }
 bool LoadMailbox(const string& fileName, Mailbox& mailbox)
 {
-    HANDLE hFile = CreateFileA(
-        fileName.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        NULL,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL
-    );
+    HANDLE hFile =
+        CreateFileA(
+            fileName.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            NULL,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            NULL
+        );
     if (hFile == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD fileSize = GetFileSize(hFile, NULL);
+    if (fileSize == INVALID_FILE_SIZE || fileSize == 0)
     {
-        cout << "Поштову скриньку не знайдено.\n";
+        CloseHandle(hFile);
         return false;
     }
-    DWORD read;
-    ReadFile(hFile, &mailbox.maxSize, sizeof(DWORD), &read, NULL);
-    ReadFile(hFile, &mailbox.messageCount, sizeof(DWORD), &read, NULL);
-    ReadFile(hFile, &mailbox.totalSize, sizeof(DWORD), &read, NULL);
-    ReadFile(hFile, &mailbox.crc, sizeof(DWORD), &read, NULL);
+    HANDLE hMapping =
+        CreateFileMappingA(
+            hFile,
+            NULL,
+            PAGE_READONLY,
+            0,
+            0,
+            NULL
+        );
+    if (hMapping == NULL)
+    {
+        CloseHandle(hFile);
+        return false;
+    }
+    BYTE* data =
+        (BYTE*)MapViewOfFile(
+            hMapping,
+            FILE_MAP_READ,
+            0,
+            0,
+            0
+        );
+    if (data == NULL)
+    {
+        CloseHandle(hMapping);
+        CloseHandle(hFile);
+        return false;
+    }
+    BYTE* ptr = data;
+    memcpy(&mailbox.maxSize, ptr, sizeof(DWORD));
+    ptr += sizeof(DWORD);
+    memcpy(&mailbox.messageCount, ptr, sizeof(DWORD));
+    ptr += sizeof(DWORD);
+    memcpy(&mailbox.totalSize, ptr, sizeof(DWORD));
+    ptr += sizeof(DWORD);
+    memcpy(&mailbox.crc, ptr, sizeof(DWORD));
+    ptr += sizeof(DWORD);
     mailbox.messages.clear();
     for (DWORD i = 0; i < mailbox.messageCount; i++)
     {
         Message msg;
-        ReadFile(hFile, &msg.size, sizeof(DWORD), &read, NULL);
-        char* buffer = new char[msg.size + 1];
-        ReadFile(hFile, buffer, msg.size, &read, NULL);
-        buffer[msg.size] = '\0';
-        msg.body = buffer;
-        delete[] buffer;
+        memcpy(&msg.size, ptr, sizeof(DWORD));
+        ptr += sizeof(DWORD);
+        msg.body.assign((char*)ptr, msg.size);
+        ptr += msg.size;
         mailbox.messages.push_back(msg);
     }
+    DWORD calculatedCrc = CalculateCRC(mailbox.messages);
+    if (calculatedCrc != mailbox.crc)
+    {
+        cout << "Помилка: контрольна сума не збігається." << endl;
+    }
+    UnmapViewOfFile(data);
+    CloseHandle(hMapping);
     CloseHandle(hFile);
     return true;
 }
